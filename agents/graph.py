@@ -25,6 +25,7 @@ class AgentState(TypedDict):
     intent_confidence: float           # 意图置信度
     slots: dict                        # 已填充的槽位
     slots_complete: bool               # 槽位是否完整
+    awaiting_slots: bool               # 是否正处于追问、等待用户补充槽位
     follow_up: str                     # 追问消息
     response: str                      # 最终回复
     ticket_id: str                     # 工单ID
@@ -102,19 +103,28 @@ class MultiAgentOrchestrator:
     def _intent_node(self, state: AgentState) -> dict:
         """意图识别节点"""
         result = self.intent_agent.recognize(state["user_input"])
+        intent = result["intent"]
+        # 若正处于槽位追问中，且用户没有明确切换意图，则延续「创建工单」意图，
+        # 避免用户仅补充“高/紧急”等答案时被误判为闲聊而丢失追问流程
+        if state.get("awaiting_slots") and intent in ("chitchat", "create_ticket"):
+            intent = "create_ticket"
         return {
-            "intent": result["intent"],
+            "intent": intent,
             "intent_confidence": result["confidence"],
             "step": "intent",
         }
 
     def _slot_node(self, state: AgentState) -> dict:
-        """槽位填充节点"""
-        result = self.slot_agent.fill(state["user_input"])
+        """槽位填充节点（合并 state 中已累积的槽位，支持多轮补充）"""
+        result = self.slot_agent.fill(
+            state["user_input"],
+            existing_slots=state.get("slots", {}),
+        )
         return {
             "slots": result["slots"],
             "slots_complete": result["complete"],
             "follow_up": result["follow_up"],
+            "awaiting_slots": not result["complete"],
             "step": "slot_filling",
         }
 
@@ -229,17 +239,20 @@ class MultiAgentOrchestrator:
 
     # ========== 公共接口 ==========
 
-    def run(self, user_input: str) -> dict:
+    def run(self, user_input: str, context: dict = None) -> dict:
         """
         运行多 Agent 协同流程
+        context: 多轮上下文，可包含上一轮累积的 slots 与 awaiting_slots 标记
         返回最终状态
         """
+        context = context or {}
         initial_state = {
             "user_input": user_input,
             "intent": "",
             "intent_confidence": 0.0,
-            "slots": {},
+            "slots": context.get("slots", {}) or {},
             "slots_complete": False,
+            "awaiting_slots": bool(context.get("awaiting_slots", False)),
             "follow_up": None,
             "response": "",
             "ticket_id": None,
@@ -249,11 +262,24 @@ class MultiAgentOrchestrator:
         }
 
         final_state = self.graph.invoke(initial_state)
+
+        intent = final_state.get("intent", "")
+        ticket_id = final_state.get("ticket_id")
+        # 需要继续追问：创建工单流程中槽位未补齐、尚未生成工单
+        need_follow_up = (
+            intent == "create_ticket"
+            and not ticket_id
+            and bool(final_state.get("follow_up"))
+        )
+
         return {
             "response": final_state.get("response", ""),
-            "intent": final_state.get("intent", ""),
-            "ticket_id": final_state.get("ticket_id"),
+            "intent": intent,
+            "ticket_id": ticket_id,
             "slots": final_state.get("slots", {}),
+            "slots_complete": final_state.get("slots_complete", False),
+            "follow_up": final_state.get("follow_up"),
+            "need_follow_up": need_follow_up,
             "assign_result": final_state.get("assign_result", {}),
             "step": final_state.get("step", ""),
         }

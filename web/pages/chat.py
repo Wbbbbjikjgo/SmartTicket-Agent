@@ -18,15 +18,34 @@ def _get_backend():
     return es_client, search_pipeline
 
 
+def _get_orchestrator():
+    """按会话复用多 Agent 编排器（保留多轮对话状态）"""
+    if "orchestrator" not in st.session_state:
+        from agents.graph import MultiAgentOrchestrator
+        es_client, search_pipeline = _get_backend()
+        st.session_state.orchestrator = MultiAgentOrchestrator(
+            es_client=es_client,
+            search_pipeline=search_pipeline,
+        )
+    return st.session_state.orchestrator
+
+
 def _run_agent(user_input: str) -> str:
-    """运行多 Agent 协同流程（接入 ES 与检索管道）"""
-    from agents.graph import MultiAgentOrchestrator
-    es_client, search_pipeline = _get_backend()
-    orchestrator = MultiAgentOrchestrator(
-        es_client=es_client,
-        search_pipeline=search_pipeline,
-    )
-    result = orchestrator.run(user_input)
+    """运行多 Agent 协同流程，并在多轮追问间传递已累积的槽位上下文"""
+    orchestrator = _get_orchestrator()
+    context = st.session_state.get("agent_ctx", {})
+    result = orchestrator.run(user_input, context=context)
+
+    if result.get("need_follow_up"):
+        # 追问中：保留已收集槽位，等待用户下一轮补充
+        st.session_state.agent_ctx = {
+            "slots": result.get("slots", {}),
+            "awaiting_slots": True,
+        }
+    else:
+        # 本轮已完结（创建/查询/检索/闲聊）：清空上下文
+        st.session_state.agent_ctx = {}
+
     return result.get("response", "已收到您的请求。")
 
 
@@ -96,4 +115,5 @@ def render():
     # 清空
     if st.sidebar.button("🗑️ 清空对话", use_container_width=True):
         st.session_state.messages = [{"role": "assistant", "content": WELCOME}]
+        st.session_state.agent_ctx = {}
         st.rerun()

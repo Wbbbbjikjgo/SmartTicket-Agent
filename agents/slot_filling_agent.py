@@ -31,12 +31,17 @@ class SlotFillingAgent:
         self.extractor = EntityExtractor()
         self.slots = {}  # 已填充的槽位
 
-    def fill(self, user_input: str, context: dict = None) -> dict:
+    def fill(self, user_input: str, context: dict = None,
+             existing_slots: dict = None) -> dict:
         """
         从用户输入中填充槽位（复用 EntityExtractor）
+        existing_slots: 上一轮已累积的槽位（多轮追问场景下由 graph 的 state 传入）
         返回: {"slots": dict, "complete": bool, "follow_up": str or None,
                "missing_slots": list}
         """
+        # 以传入的累积槽位为基础（多轮），否则沿用实例内槽位
+        base_slots = dict(existing_slots) if existing_slots is not None else dict(self.slots)
+
         # 合并上下文（多轮追问补充的信息拼接到本轮输入）
         merged_input = user_input
         if context:
@@ -47,17 +52,25 @@ class SlotFillingAgent:
         try:
             extracted = self.extractor.extract(merged_input)
 
-            # 更新槽位
+            # 用本轮抽取结果增量更新累积槽位（空字段不覆盖旧值）
+            merged_slots = dict(base_slots)
             for field in self.SLOT_FIELDS:
                 value = extracted.get(field)
                 if value:
-                    self.slots[field] = value
+                    merged_slots[field] = value
 
-            # 完整性检查（复用 check_completeness，缺失时自动生成追问）
-            completeness = self.extractor.check_completeness(extracted)
+            # 对「累积后的槽位」做完整性检查（而非仅本轮抽取结果）
+            check_input = dict(merged_slots)
+            for key in ("problem_type_confidence", "description_confidence"):
+                if key in extracted:
+                    check_input[key] = extracted[key]
+            completeness = self.extractor.check_completeness(check_input)
+
+            # 同步实例槽位（兼容旧接口）
+            self.slots = merged_slots
 
             return {
-                "slots": self.slots.copy(),
+                "slots": merged_slots,
                 "complete": completeness["complete"],
                 "follow_up": completeness["follow_up_question"],
                 "missing_slots": completeness["missing_slots"],
@@ -65,7 +78,7 @@ class SlotFillingAgent:
         except Exception as e:
             logger.error(f"槽位填充失败: {e}")
             return {
-                "slots": self.slots.copy(),
+                "slots": base_slots,
                 "complete": False,
                 "follow_up": "请描述您遇到的问题，包括问题类型、具体情况和紧急程度。",
                 "missing_slots": self.REQUIRED_SLOTS,
